@@ -9,6 +9,7 @@ Auto-detects all open documents and organizes VBA code by document.
 """
 
 import re
+import threading
 from pathlib import Path
 
 import pythoncom
@@ -16,6 +17,9 @@ import win32com.client
 
 from ._retry import retry_with_backoff
 from .exceptions import VisioNotRunningError
+
+# Seconds to wait for a graceful ``Application.Quit()`` before giving up.
+_DEFAULT_QUIT_TIMEOUT = 10.0
 
 # COM "server is busy" HRESULTs. Visio raises these for a few seconds right
 # after launch / while it processes document-load events; the call should
@@ -38,6 +42,39 @@ def _com_hresult(exc):
 def _is_transient_com_error(exc):
     """True if the COM error means "Visio is busy, retry" rather than "gone"."""
     return _com_hresult(exc) in (_RPC_E_CALL_REJECTED, _RPC_E_SERVERCALL_RETRYLATER)
+
+
+def _safe_quit(app, timeout=_DEFAULT_QUIT_TIMEOUT):
+    """Close a Visio Application via ``Quit()`` without ever hanging or killing.
+
+    Visio refuses to quit — and may pop a modal "you can't quit Visio now"
+    dialog that blocks the COM call indefinitely — when its VBA project is in
+    break/run mode. We therefore run ``Quit()`` on a daemon thread and give up
+    after ``timeout`` seconds. We never force-kill the process: if the quit does
+    not complete, Visio is simply left running for the user.
+
+    Returns True if ``Quit()`` completed cleanly, False if it timed out or
+    raised (e.g. break-mode refusal or a cross-apartment marshalling error).
+    """
+    result = {"ok": False}
+
+    def _worker():
+        # The worker runs in its own thread, so initialise COM for it before
+        # touching the (STA-owned) app reference.
+        try:
+            pythoncom.CoInitialize()
+        except pythoncom.com_error:
+            pass
+        try:
+            app.Quit()
+            result["ok"] = True
+        except Exception:
+            result["ok"] = False
+
+    worker = threading.Thread(target=_worker, name="visiowings-visio-quit", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return result["ok"] and not worker.is_alive()
 
 
 class VisioDocumentType:
@@ -129,20 +166,33 @@ class VisioDocumentManager:
         max_delay=4.0,
     )
     def _dispatch_visio(self):
-        """Attach to (or launch) Visio and verify the instance is usable.
+        """Attach to the user's running Visio and verify the instance is usable.
 
-        Two real-world failure modes are handled explicitly:
+        We use ``GetActiveObject`` rather than ``Dispatch`` so visiowings never
+        launches Visio itself — it attaches to the instance the user already has
+        open. Three real-world failure modes are handled explicitly:
 
         - **Busy server** (``RPC_E_CALL_REJECTED`` / ``RPC_E_SERVERCALL_RETRYLATER``):
           Visio rejects calls for a few seconds after launch / while loading
           documents. These are re-raised so the ``retry_with_backoff`` decorator
           retries; once attempts are exhausted it raises ``COMConnectionError``.
-        - **Unreachable attach**: ``Dispatch`` can hand back a background /
-          UWP-protected Visio whose ``Documents`` collection raises. We probe it
-          immediately and surface an actionable ``VisioNotRunningError`` instead
-          of letting the opaque COM error bubble up later.
+        - **No running instance**: ``GetActiveObject`` raises when no Visio is
+          registered in the ROT. We surface an actionable ``VisioNotRunningError``
+          ("open Visio first") instead of silently spawning a headless instance.
+        - **Unreachable attach**: a background / UWP-protected Visio can answer
+          the attach but raise from its ``Documents`` collection. We probe it
+          immediately and surface ``VisioNotRunningError`` rather than letting the
+          opaque COM error bubble up later.
         """
-        app = win32com.client.Dispatch("Visio.Application")
+        try:
+            app = win32com.client.GetActiveObject("Visio.Application")
+        except pythoncom.com_error as e:
+            if _is_transient_com_error(e):
+                raise  # let the decorator retry
+            raise VisioNotRunningError(
+                "Visio is not running, or no Visio document is open. "
+                "Open your document in Visio first, then re-run the command."
+            ) from e
         try:
             # Force a real cross-process call so a dead/zombie attach fails here.
             _ = app.Documents.Count
@@ -155,6 +205,20 @@ class VisioDocumentManager:
                 "Visio instances, reopen your document, then retry."
             ) from e
         return app
+
+    def quit_visio(self):
+        """Cleanly close the connected Visio application (opt-in; never kills).
+
+        Used by the one-shot commands when ``--quit`` is passed. Returns True on
+        a clean quit, False if Visio refused or timed out (in which case it is
+        left running). A no-op returning True when nothing is connected.
+        """
+        app = self.visio_app
+        if app is None:
+            return True
+        self.visio_app = None
+        self.main_doc = None
+        return _safe_quit(app)
 
     def connect_to_visio(self):
         """Connect to Visio and discover all open documents"""

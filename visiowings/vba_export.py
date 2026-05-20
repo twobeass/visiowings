@@ -73,6 +73,13 @@ class VisioVBAExporter:
                 print(f"❌ Error connecting to Visio: {type(e).__name__}: {e}")
             return False
 
+    def quit_visio(self):
+        """Close the connected Visio (opt-in via ``--quit``); never force-kills."""
+        doc_manager = getattr(self, "doc_manager", None)
+        if doc_manager is None:
+            return True
+        return doc_manager.quit_visio()
+
     def _normalize_content(self, content):
         """Normalize content for comparison by removing insignificant differences"""
         # Split into lines

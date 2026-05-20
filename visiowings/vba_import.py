@@ -76,6 +76,13 @@ class VisioVBAImporter:
             print(f"[DEBUG] Document map created: {list(self.document_map.keys())}")
         return True
 
+    def quit_visio(self):
+        """Close the connected Visio (opt-in via ``--quit``); never force-kills."""
+        doc_manager = getattr(self, "doc_manager", None)
+        if doc_manager is None:
+            return True
+        return doc_manager.quit_visio()
+
     # Maximum number of consecutive reconnect attempts before giving up.
     # When _ensure_connection runs into a permanently broken COM channel
     # (e.g. Visio crashed) this prevents an infinite retry loop.

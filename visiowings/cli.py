@@ -262,6 +262,8 @@ def cmd_export(args):
             for doc_folder, doc_hash in all_hashes.items():
                 print(f"[DEBUG] {doc_folder}: Hash {doc_hash[:8]}...")
 
+    _maybe_quit(exporter, args)
+
     # UAT §G4: per-document failures (e.g. PermissionError on a
     # read-only `--output`) must produce a non-zero exit code, even if
     # some documents in the batch exported successfully. The exporter
@@ -400,6 +402,26 @@ def _discover_open_documents() -> list[str]:
         return []
 
 
+def _maybe_quit(connected, args) -> None:
+    """Close Visio after a one-shot command when ``--quit`` was passed.
+
+    Non-destructive: only acts on an active connection, uses a graceful
+    ``Application.Quit()`` (never a force-kill), and merely warns if Visio
+    refuses (e.g. VBA break mode) instead of failing the command.
+    """
+    if not getattr(args, "quit", False):
+        return
+    if getattr(connected, "visio_app", None) is None:
+        return
+    if connected.quit_visio():
+        print("\n✓ Closed Visio.")
+    else:
+        print(
+            "\n⚠️  Could not close Visio cleanly (it may be busy or in VBA break "
+            "mode). Left it running."
+        )
+
+
 def cmd_import(args):
     """Import command: Import VBA modules only"""
     # Validate before pulling in COM (see cmd_edit).
@@ -449,6 +471,8 @@ def cmd_import(args):
         print(f"\n✓ {imported_count} modules imported")
     else:
         print("\n⚠️  No modules imported (or all skipped)")
+
+    _maybe_quit(importer, args)
 
 
 # --------------------------------------------------------------------------- #
@@ -592,6 +616,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force export of .frx files even if .frm code has not changed",
     )
+    export_parser.add_argument(
+        "--quit",
+        action="store_true",
+        help=(
+            "After exporting, close the connected Visio with a graceful "
+            "Application.Quit() (never force-kills). Visio is left running if it "
+            "refuses (e.g. VBA break mode)."
+        ),
+    )
 
     # Import command
     import_parser = subparsers.add_parser("import", help="Import VBA modules (one-time)")
@@ -645,6 +678,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "--rd",
         action="store_true",
         help="Use Rubberduck @Folder annotations for directory structure",
+    )
+    import_parser.add_argument(
+        "--quit",
+        action="store_true",
+        help=(
+            "After importing, close the connected Visio with a graceful "
+            "Application.Quit() (never force-kills). Visio is left running if it "
+            "refuses (e.g. VBA break mode)."
+        ),
     )
 
     return parser

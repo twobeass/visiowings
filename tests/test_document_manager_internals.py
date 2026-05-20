@@ -6,6 +6,8 @@ construction against the spec-based fakes from ``tests/_visio_mocks.py``.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 import pythoncom
 import win32com.client
@@ -24,6 +26,7 @@ from visiowings.document_manager import (
     VisioDocumentType,
     _com_hresult,
     _is_transient_com_error,
+    _safe_quit,
     sanitize_document_name,
 )
 from visiowings.exceptions import COMConnectionError, VisioNotRunningError
@@ -165,7 +168,8 @@ def test_com_hresult_none_when_no_info():
 
 
 # --------------------------------------------------------------------------- #
-# _dispatch_visio — robust attach (retry on busy, probe for zombie instances)
+# _dispatch_visio — attach to the user's Visio (never launches; retry on busy,
+# probe for zombie instances)
 # --------------------------------------------------------------------------- #
 @pytest.fixture
 def no_sleep(monkeypatch):
@@ -181,13 +185,13 @@ def test_dispatch_visio_retries_on_busy_then_succeeds(monkeypatch, no_sleep):
     app = make_visio_app(FakeVisioDocument(name="Drawing1.vsdm"))
     calls = {"n": 0}
 
-    def fake_dispatch(progid):
+    def fake_attach(progid):
         calls["n"] += 1
         if calls["n"] < 3:
             raise pythoncom.com_error(_RPC_E_CALL_REJECTED)
         return app
 
-    monkeypatch.setattr(win32com.client, "Dispatch", fake_dispatch)
+    monkeypatch.setattr(win32com.client, "GetActiveObject", fake_attach)
     assert _manager()._dispatch_visio() is app
     assert calls["n"] == 3
 
@@ -204,7 +208,7 @@ def test_dispatch_visio_retries_on_transient_probe(monkeypatch, no_sleep):
                 raise pythoncom.com_error(_RPC_E_SERVERCALL_RETRYLATER)
             return good.Documents
 
-    monkeypatch.setattr(win32com.client, "Dispatch", lambda progid: _Flaky())
+    monkeypatch.setattr(win32com.client, "GetActiveObject", lambda progid: _Flaky())
     result = _manager()._dispatch_visio()
     assert result is not None
     assert probes["n"] == 2  # first probe rejected, retried, second succeeded
@@ -214,8 +218,19 @@ def test_dispatch_visio_exhausts_to_com_connection_error(monkeypatch, no_sleep):
     def always_busy(progid):
         raise pythoncom.com_error(_RPC_E_SERVERCALL_RETRYLATER)
 
-    monkeypatch.setattr(win32com.client, "Dispatch", always_busy)
+    monkeypatch.setattr(win32com.client, "GetActiveObject", always_busy)
     with pytest.raises(COMConnectionError):
+        _manager()._dispatch_visio()
+
+
+def test_dispatch_visio_not_running_raises_not_running(monkeypatch, no_sleep):
+    # GetActiveObject raises when no Visio is registered: visiowings must NOT
+    # spawn one — it surfaces an actionable "open Visio first" error.
+    def nothing_registered(progid):
+        raise pythoncom.com_error(_MK_E_UNAVAILABLE)
+
+    monkeypatch.setattr(win32com.client, "GetActiveObject", nothing_registered)
+    with pytest.raises(VisioNotRunningError):
         _manager()._dispatch_visio()
 
 
@@ -225,6 +240,56 @@ def test_dispatch_visio_zombie_attach_raises_not_running(monkeypatch, no_sleep):
         def Documents(self):
             raise pythoncom.com_error(_MK_E_UNAVAILABLE)
 
-    monkeypatch.setattr(win32com.client, "Dispatch", lambda progid: _Zombie())
+    monkeypatch.setattr(win32com.client, "GetActiveObject", lambda progid: _Zombie())
     with pytest.raises(VisioNotRunningError):
         _manager()._dispatch_visio()
+
+
+# --------------------------------------------------------------------------- #
+# _safe_quit / quit_visio — graceful close, never force-kills
+# --------------------------------------------------------------------------- #
+class _QuitApp:
+    def __init__(self, behaviour="ok", delay=0.0):
+        self.behaviour = behaviour
+        self.delay = delay
+        self.quit_called = False
+
+    def Quit(self):
+        self.quit_called = True
+        if self.delay:
+            time.sleep(self.delay)
+        if self.behaviour == "raise":
+            raise pythoncom.com_error(_MK_E_UNAVAILABLE)
+
+
+def test_safe_quit_returns_true_on_clean_quit():
+    app = _QuitApp("ok")
+    assert _safe_quit(app) is True
+    assert app.quit_called is True
+
+
+def test_safe_quit_returns_false_when_quit_raises():
+    app = _QuitApp("raise")
+    assert _safe_quit(app) is False
+
+
+def test_safe_quit_returns_false_on_timeout():
+    app = _QuitApp("ok", delay=5.0)
+    assert _safe_quit(app, timeout=0.1) is False
+
+
+def test_quit_visio_noop_when_not_connected():
+    mgr = _manager()
+    assert mgr.visio_app is None
+    assert mgr.quit_visio() is True
+
+
+def test_quit_visio_closes_connected_app_and_clears_state():
+    mgr = _manager()
+    app = _QuitApp("ok")
+    mgr.visio_app = app
+    mgr.main_doc = object()
+    assert mgr.quit_visio() is True
+    assert app.quit_called is True
+    assert mgr.visio_app is None
+    assert mgr.main_doc is None
