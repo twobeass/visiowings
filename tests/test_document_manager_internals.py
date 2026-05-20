@@ -7,17 +7,29 @@ construction against the spec-based fakes from ``tests/_visio_mocks.py``.
 from __future__ import annotations
 
 import pytest
+import pythoncom
+import win32com.client
 
 from tests._visio_mocks import (
     FakeVBComponent,
     FakeVisioDocument,
     VBComponentType,
+    make_visio_app,
 )
 from visiowings.document_manager import (
+    _RPC_E_CALL_REJECTED,
+    _RPC_E_SERVERCALL_RETRYLATER,
     VisioDocumentInfo,
+    VisioDocumentManager,
     VisioDocumentType,
+    _com_hresult,
+    _is_transient_com_error,
     sanitize_document_name,
 )
+from visiowings.exceptions import COMConnectionError, VisioNotRunningError
+
+# A non-transient COM error: MK_E_UNAVAILABLE (operation unavailable).
+_MK_E_UNAVAILABLE = -2147221021
 
 
 # --------------------------------------------------------------------------- #
@@ -121,3 +133,98 @@ class TestVisioDocumentInfo:
         assert "Drawing1.vsdm" in rendered
         assert "Drawing" in rendered
         assert "True" in rendered
+
+
+# --------------------------------------------------------------------------- #
+# COM error classification helpers
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "hresult,expected",
+    [
+        (_RPC_E_CALL_REJECTED, True),
+        (_RPC_E_SERVERCALL_RETRYLATER, True),
+        (_MK_E_UNAVAILABLE, False),
+        (0, False),
+    ],
+)
+def test_is_transient_com_error(hresult, expected):
+    assert _is_transient_com_error(pythoncom.com_error(hresult)) is expected
+
+
+def test_com_hresult_prefers_attribute():
+    assert _com_hresult(pythoncom.com_error(_RPC_E_CALL_REJECTED)) == _RPC_E_CALL_REJECTED
+
+
+def test_com_hresult_falls_back_to_args():
+    # A bare exception with no .hresult attribute still yields its first arg.
+    assert _com_hresult(Exception(123, "boom")) == 123
+
+
+def test_com_hresult_none_when_no_info():
+    assert _com_hresult(Exception()) is None
+
+
+# --------------------------------------------------------------------------- #
+# _dispatch_visio — robust attach (retry on busy, probe for zombie instances)
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def no_sleep(monkeypatch):
+    """Make retry_with_backoff's backoff instant."""
+    monkeypatch.setattr("visiowings._retry.time.sleep", lambda *_: None)
+
+
+def _manager():
+    return VisioDocumentManager("C:\\Docs\\Drawing1.vsdm")
+
+
+def test_dispatch_visio_retries_on_busy_then_succeeds(monkeypatch, no_sleep):
+    app = make_visio_app(FakeVisioDocument(name="Drawing1.vsdm"))
+    calls = {"n": 0}
+
+    def fake_dispatch(progid):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise pythoncom.com_error(_RPC_E_CALL_REJECTED)
+        return app
+
+    monkeypatch.setattr(win32com.client, "Dispatch", fake_dispatch)
+    assert _manager()._dispatch_visio() is app
+    assert calls["n"] == 3
+
+
+def test_dispatch_visio_retries_on_transient_probe(monkeypatch, no_sleep):
+    good = make_visio_app(FakeVisioDocument(name="Drawing1.vsdm"))
+    probes = {"n": 0}
+
+    class _Flaky:
+        @property
+        def Documents(self):
+            probes["n"] += 1
+            if probes["n"] == 1:
+                raise pythoncom.com_error(_RPC_E_SERVERCALL_RETRYLATER)
+            return good.Documents
+
+    monkeypatch.setattr(win32com.client, "Dispatch", lambda progid: _Flaky())
+    result = _manager()._dispatch_visio()
+    assert result is not None
+    assert probes["n"] == 2  # first probe rejected, retried, second succeeded
+
+
+def test_dispatch_visio_exhausts_to_com_connection_error(monkeypatch, no_sleep):
+    def always_busy(progid):
+        raise pythoncom.com_error(_RPC_E_SERVERCALL_RETRYLATER)
+
+    monkeypatch.setattr(win32com.client, "Dispatch", always_busy)
+    with pytest.raises(COMConnectionError):
+        _manager()._dispatch_visio()
+
+
+def test_dispatch_visio_zombie_attach_raises_not_running(monkeypatch, no_sleep):
+    class _Zombie:
+        @property
+        def Documents(self):
+            raise pythoncom.com_error(_MK_E_UNAVAILABLE)
+
+    monkeypatch.setattr(win32com.client, "Dispatch", lambda progid: _Zombie())
+    with pytest.raises(VisioNotRunningError):
+        _manager()._dispatch_visio()

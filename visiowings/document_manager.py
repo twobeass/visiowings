@@ -14,6 +14,31 @@ from pathlib import Path
 import pythoncom
 import win32com.client
 
+from ._retry import retry_with_backoff
+from .exceptions import VisioNotRunningError
+
+# COM "server is busy" HRESULTs. Visio raises these for a few seconds right
+# after launch / while it processes document-load events; the call should
+# simply be retried rather than treated as a hard failure.
+_RPC_E_CALL_REJECTED = -2147418111  # 0x80010001
+_RPC_E_SERVERCALL_RETRYLATER = -2147417843  # 0x8001010A
+
+
+def _com_hresult(exc):
+    """Best-effort extraction of the HRESULT from a pythoncom.com_error."""
+    hresult = getattr(exc, "hresult", None)
+    if hresult is not None:
+        return hresult
+    args = getattr(exc, "args", None)
+    if args:
+        return args[0]
+    return None
+
+
+def _is_transient_com_error(exc):
+    """True if the COM error means "Visio is busy, retry" rather than "gone"."""
+    return _com_hresult(exc) in (_RPC_E_CALL_REJECTED, _RPC_E_SERVERCALL_RETRYLATER)
+
 
 class VisioDocumentType:
     """Visio document type constants"""
@@ -97,85 +122,113 @@ class VisioDocumentManager:
         self.main_doc = None
         self.documents = []  # List of VisioDocumentInfo
 
+    @retry_with_backoff(
+        exceptions=(pythoncom.com_error,),
+        max_attempts=4,
+        initial_delay=0.3,
+        max_delay=4.0,
+    )
+    def _dispatch_visio(self):
+        """Attach to (or launch) Visio and verify the instance is usable.
+
+        Two real-world failure modes are handled explicitly:
+
+        - **Busy server** (``RPC_E_CALL_REJECTED`` / ``RPC_E_SERVERCALL_RETRYLATER``):
+          Visio rejects calls for a few seconds after launch / while loading
+          documents. These are re-raised so the ``retry_with_backoff`` decorator
+          retries; once attempts are exhausted it raises ``COMConnectionError``.
+        - **Unreachable attach**: ``Dispatch`` can hand back a background /
+          UWP-protected Visio whose ``Documents`` collection raises. We probe it
+          immediately and surface an actionable ``VisioNotRunningError`` instead
+          of letting the opaque COM error bubble up later.
+        """
+        app = win32com.client.Dispatch("Visio.Application")
+        try:
+            # Force a real cross-process call so a dead/zombie attach fails here.
+            _ = app.Documents.Count
+        except pythoncom.com_error as e:
+            if _is_transient_com_error(e):
+                raise  # let the decorator retry
+            raise VisioNotRunningError(
+                "A Visio process is running but is not reachable for automation "
+                "(possibly a background or UWP-protected instance). Close hidden "
+                "Visio instances, reopen your document, then retry."
+            ) from e
+        return app
+
     def connect_to_visio(self):
         """Connect to Visio and discover all open documents"""
+        # Ensure COM is initialized in this thread.
+        # CoInitialize raises com_error if the apartment is already set
+        # to a conflicting threading model (RPC_E_CHANGED_MODE); that's
+        # fine - it just means somebody initialised it ahead of us.
         try:
-            # Ensure COM is initialized in this thread.
-            # CoInitialize raises com_error if the apartment is already set
-            # to a conflicting threading model (RPC_E_CHANGED_MODE); that's
-            # fine - it just means somebody initialised it ahead of us.
-            try:
-                pythoncom.CoInitialize()
-                if self.debug:
-                    print("[DEBUG] COM initialized in document_manager")
-            except pythoncom.com_error as e:
-                if self.debug:
-                    print(f"[DEBUG] COM already initialized in document_manager ({e})")
-
-            self.visio_app = win32com.client.Dispatch("Visio.Application")
-
-            # Find main document
-            main_doc_found = False
-            main_file_name = self.main_file_path.name.lower()
-
-            # Debug: Show all open documents
+            pythoncom.CoInitialize()
             if self.debug:
-                print(f"[DEBUG] Looking for: {self.main_file_path!s}")
-                print(f"[DEBUG] Filename: {main_file_name}")
-                print("[DEBUG] Open documents in Visio:")
+                print("[DEBUG] COM initialized in document_manager")
+        except pythoncom.com_error as e:
+            if self.debug:
+                print(f"[DEBUG] COM already initialized in document_manager ({e})")
 
+        # Connection failures surface as typed VisiowingsError subclasses
+        # (VisioNotRunningError / COMConnectionError); the CLI catches those at
+        # the top level and prints an actionable message.
+        self.visio_app = self._dispatch_visio()
+
+        # Find main document
+        main_doc_found = False
+        main_file_name = self.main_file_path.name.lower()
+
+        # Debug: Show all open documents
+        if self.debug:
+            print(f"[DEBUG] Looking for: {self.main_file_path!s}")
+            print(f"[DEBUG] Filename: {main_file_name}")
+            print("[DEBUG] Open documents in Visio:")
+
+        for doc in self.visio_app.Documents:
+            doc_full_path = doc.FullName.lower()
+            doc_name = Path(doc_full_path).name.lower()
+
+            if self.debug:
+                print(f"[DEBUG]   - {doc.Name}")
+                print(f"[DEBUG]     Path: {doc_full_path}")
+
+            # Strategy 1: Exact path match
+            if doc_full_path == str(self.main_file_path).lower():
+                self.main_doc = doc
+                main_doc_found = True
+                if self.debug:
+                    print("[DEBUG]     ✓ MATCHED (exact path)")
+                break
+
+            # Strategy 2: Filename match (for OneDrive, SharePoint, etc.)
+            if doc_name == main_file_name:
+                self.main_doc = doc
+                main_doc_found = True
+                if self.debug:
+                    print("[DEBUG]     ✓ MATCHED (by filename)")
+                    print("[DEBUG]     Note: Using filename match because paths differ")
+                    print(f"[DEBUG]     Expected: {self.main_file_path!s}")
+                    print(f"[DEBUG]     Actual:   {doc_full_path}")
+                break
+
+        if not main_doc_found:
+            print(f"⚠️  Document not found: {self.main_file_path.name}")
+            print("\n   Open documents in Visio:")
             for doc in self.visio_app.Documents:
-                doc_full_path = doc.FullName.lower()
-                doc_name = Path(doc_full_path).name.lower()
-
-                if self.debug:
-                    print(f"[DEBUG]   - {doc.Name}")
-                    print(f"[DEBUG]     Path: {doc_full_path}")
-
-                # Strategy 1: Exact path match
-                if doc_full_path == str(self.main_file_path).lower():
-                    self.main_doc = doc
-                    main_doc_found = True
-                    if self.debug:
-                        print("[DEBUG]     ✓ MATCHED (exact path)")
-                    break
-
-                # Strategy 2: Filename match (for OneDrive, SharePoint, etc.)
-                if doc_name == main_file_name:
-                    self.main_doc = doc
-                    main_doc_found = True
-                    if self.debug:
-                        print("[DEBUG]     ✓ MATCHED (by filename)")
-                        print("[DEBUG]     Note: Using filename match because paths differ")
-                        print(f"[DEBUG]     Expected: {self.main_file_path!s}")
-                        print(f"[DEBUG]     Actual:   {doc_full_path}")
-                    break
-
-            if not main_doc_found:
-                print(f"⚠️  Document not found: {self.main_file_path.name}")
-                print("\n   Open documents in Visio:")
-                for doc in self.visio_app.Documents:
-                    print(f"     - {doc.Name}")
-                print("\n   Tip: Make sure the document is open in Visio")
-                return False
-
-            # Discover all open documents
-            self._discover_documents()
-
-            if self.debug:
-                print(f"[DEBUG] Documents found: {len(self.documents)}")
-                for doc_info in self.documents:
-                    print(f"[DEBUG]   - {doc_info}")
-
-            return True
-
-        except Exception as e:
-            print(f"❌ Error connecting to Visio: {e}")
-            if self.debug:
-                import traceback
-
-                traceback.print_exc()
+                print(f"     - {doc.Name}")
+            print("\n   Tip: Make sure the document is open in Visio")
             return False
+
+        # Discover all open documents
+        self._discover_documents()
+
+        if self.debug:
+            print(f"[DEBUG] Documents found: {len(self.documents)}")
+            for doc_info in self.documents:
+                print(f"[DEBUG]   - {doc_info}")
+
+        return True
 
     def _discover_documents(self):
         """Discover all open documents with VBA code"""

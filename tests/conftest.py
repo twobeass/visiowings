@@ -27,6 +27,9 @@ def _install_pywin32_stubs() -> None:
         client.Dispatch = MagicMock(name="Dispatch")  # type: ignore[attr-defined]
         client.GetActiveObject = MagicMock(name="GetActiveObject")  # type: ignore[attr-defined]
         sys.modules["win32com.client"] = client
+        # Mirror what the real `import win32com.client` does: bind the submodule
+        # as an attribute of the package so ``win32com.client.Dispatch`` resolves.
+        sys.modules["win32com"].client = client  # type: ignore[attr-defined]
 
     if "pythoncom" not in sys.modules:
         pythoncom = ModuleType("pythoncom")
