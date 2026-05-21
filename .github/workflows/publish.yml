@@ -121,7 +121,8 @@ jobs:
       name: pypi
       url: https://pypi.org/p/visiowings
     permissions:
-      id-token: write
+      id-token: write  # OIDC for PyPI Trusted Publishing
+      contents: write  # attach wheel + sdist to the GitHub Release
     steps:
       - uses: actions/download-artifact@v8
         with:
