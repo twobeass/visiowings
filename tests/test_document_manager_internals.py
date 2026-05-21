@@ -317,9 +317,7 @@ def test_quit_visio_closes_connected_app_and_clears_state(monkeypatch):
 # _documents_snapshot — retry the Documents enumeration while Visio is busy
 # --------------------------------------------------------------------------- #
 def test_documents_snapshot_retries_on_busy_then_returns_list(no_sleep):
-    good = make_visio_app(
-        FakeVisioDocument(name="A.vsdm"), FakeVisioDocument(name="B.vsdm")
-    )
+    good = make_visio_app(FakeVisioDocument(name="A.vsdm"), FakeVisioDocument(name="B.vsdm"))
     calls = {"n": 0}
 
     class _BusyApp:

@@ -520,9 +520,7 @@ class TestCreateTempCodepageFileLineEndings:
     def test_lf_source_normalised_to_crlf(self, tmp_path):
         importer = VisioVBAImporter("dummy.vsdm")
         src = tmp_path / "Module1.bas"
-        src.write_bytes(
-            b'Attribute VB_Name = "Module1"\nOption Explicit\nSub Foo()\nEnd Sub\n'
-        )
+        src.write_bytes(b'Attribute VB_Name = "Module1"\nOption Explicit\nSub Foo()\nEnd Sub\n')
         data = _write_temp_and_read_bytes(importer, src)
         assert b"\r\n" in data
         # Every LF must be part of a CRLF — no lone LF survives.
