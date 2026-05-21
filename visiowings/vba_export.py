@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .document_manager import VisioDocumentManager
 from .encoding import DEFAULT_CODEPAGE, resolve_encoding
+from .exceptions import VisiowingsError
 
 
 class VisioVBAExporter:
@@ -63,10 +64,21 @@ class VisioVBAExporter:
             if not silent:
                 self.doc_manager.print_summary()
             return True
+        except VisiowingsError:
+            # Typed connection errors (VisioNotRunningError / COMConnectionError)
+            # carry an actionable message; let the CLI report them at the top level.
+            raise
         except Exception as e:
             if not silent:
                 print(f"❌ Error connecting to Visio: {type(e).__name__}: {e}")
             return False
+
+    def quit_visio(self):
+        """Close the connected Visio (opt-in via ``--quit``); never force-kills."""
+        doc_manager = getattr(self, "doc_manager", None)
+        if doc_manager is None:
+            return True
+        return doc_manager.quit_visio()
 
     def _normalize_content(self, content):
         """Normalize content for comparison by removing insignificant differences"""

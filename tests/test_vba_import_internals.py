@@ -503,3 +503,41 @@ class TestDedupeOptionExplicit:
         comp.CodeModule.Lines.side_effect = Exception("broken COM")
         # Must not raise; returns 0 on failure.
         assert VisioVBAImporter._dedupe_option_explicit(comp) == 0
+
+
+# --------------------------------------------------------------------------- #
+# _create_temp_codepage_file — CRLF normalisation for VBComponents.Import (EB-21)
+# --------------------------------------------------------------------------- #
+def _write_temp_and_read_bytes(importer, src):
+    temp_path = importer._create_temp_codepage_file(src, "cp1252")
+    try:
+        return Path(temp_path).read_bytes()
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
+
+
+class TestCreateTempCodepageFileLineEndings:
+    def test_lf_source_normalised_to_crlf(self, tmp_path):
+        importer = VisioVBAImporter("dummy.vsdm")
+        src = tmp_path / "Module1.bas"
+        src.write_bytes(b'Attribute VB_Name = "Module1"\nOption Explicit\nSub Foo()\nEnd Sub\n')
+        data = _write_temp_and_read_bytes(importer, src)
+        assert b"\r\n" in data
+        # Every LF must be part of a CRLF — no lone LF survives.
+        assert b"\n" not in data.replace(b"\r\n", b"")
+
+    def test_crlf_source_is_idempotent(self, tmp_path):
+        importer = VisioVBAImporter("dummy.vsdm")
+        src = tmp_path / "Module1.bas"
+        src.write_bytes(b'Attribute VB_Name = "Module1"\r\nOption Explicit\r\n')
+        data = _write_temp_and_read_bytes(importer, src)
+        assert b"\n" not in data.replace(b"\r\n", b"")
+        assert b"\r\r" not in data  # CRLF not doubled into CR CR LF
+
+    def test_prepended_header_is_crlf_terminated(self, tmp_path):
+        importer = VisioVBAImporter("dummy.vsdm")
+        src = tmp_path / "Helper.bas"
+        # No Attribute VB_Name → importer prepends the header; it must be CRLF.
+        src.write_bytes(b"Option Explicit\nSub Bar()\nEnd Sub\n")
+        data = _write_temp_and_read_bytes(importer, src)
+        assert data.startswith(b'Attribute VB_Name = "Helper"\r\n')

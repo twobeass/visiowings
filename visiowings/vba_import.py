@@ -76,6 +76,13 @@ class VisioVBAImporter:
             print(f"[DEBUG] Document map created: {list(self.document_map.keys())}")
         return True
 
+    def quit_visio(self):
+        """Close the connected Visio (opt-in via ``--quit``); never force-kills."""
+        doc_manager = getattr(self, "doc_manager", None)
+        if doc_manager is None:
+            return True
+        return doc_manager.quit_visio()
+
     # Maximum number of consecutive reconnect attempts before giving up.
     # When _ensure_connection runs into a permanently broken COM channel
     # (e.g. Visio crashed) this prevents an infinite retry loop.
@@ -277,6 +284,14 @@ class VisioVBAImporter:
             text = header + text
         if text and not text.endswith("\n"):
             text += "\n"
+
+        # Normalise to CRLF before writing. ``VBComponents.Import`` only parses
+        # the ``VERSION 1.0 CLASS / BEGIN / Attribute VB_*`` class-header block
+        # when its lines are CRLF-terminated; an LF-only file (common when VBA
+        # is edited in VS Code with eol=lf) gets the header dumped into the
+        # module body and breaks the project compile. Collapse any CR/CRLF/LF
+        # to a single LF first, then to CRLF, so mixed endings are fixed too.
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
 
         # Encode upfront, in memory. If the codepage can't represent some
         # code point we want to fail BEFORE writing anything and BEFORE
