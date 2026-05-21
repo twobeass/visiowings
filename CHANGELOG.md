@@ -9,6 +9,13 @@ From version 0.6.1 onwards, this changelog is generated automatically by
 [release-please](https://github.com/googleapis/release-please) from
 [Conventional Commit](https://www.conventionalcommits.org/) messages.
 
+## [1.0.2](https://github.com/twobeass/visiowings/compare/1.0.1...1.0.2) (2026-05-21)
+
+
+### Bug Fixes
+
+* **ci:** grant contents:write to publish-pypi for release-asset upload ([#33](https://github.com/twobeass/visiowings/issues/33)) ([241a50f](https://github.com/twobeass/visiowings/commit/241a50f78e71e3ef7f977abc2a6110ed00159f8c))
+
 ## [1.0.1](https://github.com/twobeass/visiowings/compare/1.0.0...1.0.1) (2026-05-21)
 
 
