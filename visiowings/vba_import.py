@@ -285,6 +285,14 @@ class VisioVBAImporter:
         if text and not text.endswith("\n"):
             text += "\n"
 
+        # Normalise to CRLF before writing. ``VBComponents.Import`` only parses
+        # the ``VERSION 1.0 CLASS / BEGIN / Attribute VB_*`` class-header block
+        # when its lines are CRLF-terminated; an LF-only file (common when VBA
+        # is edited in VS Code with eol=lf) gets the header dumped into the
+        # module body and breaks the project compile. Collapse any CR/CRLF/LF
+        # to a single LF first, then to CRLF, so mixed endings are fixed too.
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+
         # Encode upfront, in memory. If the codepage can't represent some
         # code point we want to fail BEFORE writing anything and BEFORE
         # the caller removes the existing module — otherwise the user

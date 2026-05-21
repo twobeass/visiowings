@@ -131,6 +131,10 @@ class VisioDocumentInfo:
         self.name = doc.Name
         self.full_name = doc.FullName
         self.type = doc.Type
+        # Set to True when the VBA object model could not be read because Visio
+        # blocked programmatic access (Trust Center), as opposed to the document
+        # genuinely containing no VBA.
+        self.vba_access_blocked = False
         self.has_vba = self._check_has_vba()
         self.folder_name = sanitize_document_name(self.name)
 
@@ -140,11 +144,18 @@ class VisioDocumentInfo:
             vb_project = self.doc.VBProject
             if vb_project and vb_project.VBComponents.Count > 0:
                 return True
-        except (AttributeError, pythoncom.com_error) as e:
-            # AttributeError: VBProject is not exposed (e.g. trust center
-            # disallows VBA access). com_error: VBA disabled for this doc.
+        except AttributeError as e:
+            # VBProject is not exposed at all for this document type.
             if self.debug:
                 print(f"[DEBUG] No VBProject for {self.name}: {type(e).__name__}: {e}")
+        except pythoncom.com_error as e:
+            # A COM error (rather than a clean Count == 0) almost always means
+            # the VBA object model is locked: Trust Center → "Trust access to
+            # the VBA project object model" is disabled. Flag it so the manager
+            # can give an actionable hint instead of a misleading "no VBA".
+            self.vba_access_blocked = True
+            if self.debug:
+                print(f"[DEBUG] VBProject access blocked for {self.name}: {e}")
         return False
 
     def get_type_name(self):
@@ -169,6 +180,28 @@ class VisioDocumentManager:
         self.visio_app = None
         self.main_doc = None
         self.documents = []  # List of VisioDocumentInfo
+        # Set during discovery when at least one open document blocked VBA
+        # object-model access (Trust Center), so callers can hint the user.
+        self.vba_access_blocked = False
+
+    @retry_with_backoff(
+        exceptions=(pythoncom.com_error,),
+        max_attempts=4,
+        initial_delay=0.3,
+        max_delay=4.0,
+    )
+    def _documents_snapshot(self):
+        """Return a list snapshot of the open documents, retrying while busy.
+
+        Visio commonly rejects calls with RPC_E_CALL_REJECTED for a few seconds
+        after a document opens (load events still firing). Iterating the live
+        ``Documents`` collection unguarded would abort the command on such a
+        transient rejection; the retry decorator rides it out and only raises
+        COMConnectionError once attempts are exhausted. Returning a Python list
+        also lets callers reuse the snapshot without re-hitting COM.
+        """
+        assert self.visio_app is not None  # connect_to_visio guarantees this
+        return list(self.visio_app.Documents)
 
     @retry_with_backoff(
         exceptions=(pythoncom.com_error,),
@@ -254,13 +287,17 @@ class VisioDocumentManager:
         main_doc_found = False
         main_file_name = self.main_file_path.name.lower()
 
+        # Snapshot the open documents once (retries through Visio "busy"
+        # rejections) and reuse it for matching + diagnostics.
+        open_documents = self._documents_snapshot()
+
         # Debug: Show all open documents
         if self.debug:
             print(f"[DEBUG] Looking for: {self.main_file_path!s}")
             print(f"[DEBUG] Filename: {main_file_name}")
             print("[DEBUG] Open documents in Visio:")
 
-        for doc in self.visio_app.Documents:
+        for doc in open_documents:
             doc_full_path = doc.FullName.lower()
             doc_name = Path(doc_full_path).name.lower()
 
@@ -290,7 +327,7 @@ class VisioDocumentManager:
         if not main_doc_found:
             print(f"⚠️  Document not found: {self.main_file_path.name}")
             print("\n   Open documents in Visio:")
-            for doc in self.visio_app.Documents:
+            for doc in open_documents:
                 print(f"     - {doc.Name}")
             print("\n   Tip: Make sure the document is open in Visio")
             return False
@@ -308,11 +345,14 @@ class VisioDocumentManager:
     def _discover_documents(self):
         """Discover all open documents with VBA code"""
         self.documents = []
+        self.vba_access_blocked = False
 
         try:
-            assert self.visio_app is not None  # connect() guarantees this
-            for doc in self.visio_app.Documents:
+            for doc in self._documents_snapshot():
                 doc_info = VisioDocumentInfo(doc, debug=self.debug)
+
+                if doc_info.vba_access_blocked:
+                    self.vba_access_blocked = True
 
                 # Only include documents with VBA code
                 if doc_info.has_vba:
@@ -348,6 +388,13 @@ class VisioDocumentManager:
         """Print summary of discovered documents"""
         if not self.documents:
             print("⚠️  No documents with VBA code found")
+            if self.vba_access_blocked:
+                print(
+                    "   Note: Visio blocked programmatic access to the VBA project.\n"
+                    "   Enable it via: File → Options → Trust Center → Trust Center\n"
+                    "   Settings → Macro Settings → 'Trust access to the VBA project\n"
+                    "   object model', then re-run."
+                )
             return
 
         print(f"\n📚 Documents with VBA found: {len(self.documents)}")

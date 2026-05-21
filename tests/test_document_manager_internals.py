@@ -311,3 +311,70 @@ def test_quit_visio_closes_connected_app_and_clears_state(monkeypatch):
     assert app.quit_called is True
     assert mgr.visio_app is None
     assert mgr.main_doc is None
+
+
+# --------------------------------------------------------------------------- #
+# _documents_snapshot — retry the Documents enumeration while Visio is busy
+# --------------------------------------------------------------------------- #
+def test_documents_snapshot_retries_on_busy_then_returns_list(no_sleep):
+    good = make_visio_app(
+        FakeVisioDocument(name="A.vsdm"), FakeVisioDocument(name="B.vsdm")
+    )
+    calls = {"n": 0}
+
+    class _BusyApp:
+        @property
+        def Documents(self):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise pythoncom.com_error(_RPC_E_CALL_REJECTED)
+            return good.Documents
+
+    mgr = _manager()
+    mgr.visio_app = _BusyApp()
+    docs = mgr._documents_snapshot()
+    assert [d.Name for d in docs] == ["A.vsdm", "B.vsdm"]
+    assert calls["n"] == 3
+
+
+# --------------------------------------------------------------------------- #
+# Trust Center: VBA-object-model access blocked is flagged, not silently dropped
+# --------------------------------------------------------------------------- #
+class _VbaBlockedDoc:
+    """A Visio doc whose VBProject access raises (Trust Center locked)."""
+
+    def __init__(self, name="Locked.vsdm"):
+        self.Name = name
+        self.FullName = "C:\\Docs\\" + name
+        self.Type = VisioDocumentType.DRAWING
+
+    @property
+    def VBProject(self):
+        raise pythoncom.com_error(
+            -2147352567, "Programmatic access to Visual Basic Project is not trusted"
+        )
+
+
+def test_vba_access_blocked_flag_set_on_com_error():
+    info = VisioDocumentInfo(_VbaBlockedDoc())
+    assert info.has_vba is False
+    assert info.vba_access_blocked is True
+
+
+def test_no_vba_does_not_set_access_blocked():
+    doc = FakeVisioDocument(name="Empty.vsdm", components=[])
+    info = VisioDocumentInfo(doc)
+    assert info.has_vba is False
+    assert info.vba_access_blocked is False
+
+
+def test_discover_aggregates_blocked_and_summary_hints(capsys):
+    mgr = _manager()
+    mgr.visio_app = make_visio_app(_VbaBlockedDoc())
+    mgr._discover_documents()
+    assert mgr.vba_access_blocked is True
+    assert mgr.documents == []
+    mgr.print_summary()
+    out = capsys.readouterr().out
+    assert "Trust access to the VBA project" in out
+    assert "Trust Center" in out
