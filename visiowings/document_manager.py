@@ -53,20 +53,31 @@ def _safe_quit(app, timeout=_DEFAULT_QUIT_TIMEOUT):
     after ``timeout`` seconds. We never force-kill the process: if the quit does
     not complete, Visio is simply left running for the user.
 
+    The connected ``app`` reference is marshalled for the caller's STA thread
+    and cannot legally be called from the worker (``RPC_E_WRONG_THREAD``), so
+    the worker re-attaches to the running Visio via ``GetActiveObject`` and
+    quits that thread-local proxy. visiowings only ever attaches to the single
+    active instance, so this targets the same Visio we connected to.
+
     Returns True if ``Quit()`` completed cleanly, False if it timed out or
-    raised (e.g. break-mode refusal or a cross-apartment marshalling error).
+    raised (e.g. break-mode refusal, an unsaved-changes prompt, or no instance).
     """
+    if app is None:
+        return True
     result = {"ok": False}
 
     def _worker():
         # The worker runs in its own thread, so initialise COM for it before
-        # touching the (STA-owned) app reference.
+        # touching any (STA-owned) COM object.
         try:
             pythoncom.CoInitialize()
         except pythoncom.com_error:
             pass
         try:
-            app.Quit()
+            # Re-attach on this thread: the caller's `app` was marshalled for a
+            # different apartment and would raise RPC_E_WRONG_THREAD here.
+            local = win32com.client.GetActiveObject("Visio.Application")
+            local.Quit()
             result["ok"] = True
         except Exception:
             result["ok"] = False

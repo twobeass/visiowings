@@ -262,20 +262,37 @@ class _QuitApp:
             raise pythoncom.com_error(_MK_E_UNAVAILABLE)
 
 
-def test_safe_quit_returns_true_on_clean_quit():
+def test_safe_quit_returns_true_on_clean_quit(monkeypatch):
+    # The worker re-attaches via GetActiveObject (the passed ref is bound to
+    # another apartment), so that is what we stub.
     app = _QuitApp("ok")
-    assert _safe_quit(app) is True
+    monkeypatch.setattr(win32com.client, "GetActiveObject", lambda progid: app)
+    assert _safe_quit(object()) is True
     assert app.quit_called is True
 
 
-def test_safe_quit_returns_false_when_quit_raises():
+def test_safe_quit_returns_false_when_quit_raises(monkeypatch):
     app = _QuitApp("raise")
-    assert _safe_quit(app) is False
+    monkeypatch.setattr(win32com.client, "GetActiveObject", lambda progid: app)
+    assert _safe_quit(object()) is False
 
 
-def test_safe_quit_returns_false_on_timeout():
+def test_safe_quit_returns_false_on_timeout(monkeypatch):
     app = _QuitApp("ok", delay=5.0)
-    assert _safe_quit(app, timeout=0.1) is False
+    monkeypatch.setattr(win32com.client, "GetActiveObject", lambda progid: app)
+    assert _safe_quit(object(), timeout=0.1) is False
+
+
+def test_safe_quit_returns_false_when_reattach_fails(monkeypatch):
+    def gone(progid):
+        raise pythoncom.com_error(_MK_E_UNAVAILABLE)
+
+    monkeypatch.setattr(win32com.client, "GetActiveObject", gone)
+    assert _safe_quit(object()) is False
+
+
+def test_safe_quit_noop_when_app_is_none():
+    assert _safe_quit(None) is True
 
 
 def test_quit_visio_noop_when_not_connected():
@@ -284,11 +301,12 @@ def test_quit_visio_noop_when_not_connected():
     assert mgr.quit_visio() is True
 
 
-def test_quit_visio_closes_connected_app_and_clears_state():
+def test_quit_visio_closes_connected_app_and_clears_state(monkeypatch):
     mgr = _manager()
     app = _QuitApp("ok")
-    mgr.visio_app = app
+    mgr.visio_app = object()  # marshalled ref; worker re-attaches below
     mgr.main_doc = object()
+    monkeypatch.setattr(win32com.client, "GetActiveObject", lambda progid: app)
     assert mgr.quit_visio() is True
     assert app.quit_called is True
     assert mgr.visio_app is None
