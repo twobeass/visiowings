@@ -86,7 +86,7 @@ jobs:
         run: pip-licenses --format=json --with-urls --with-license-file --no-license-path > licenses.json
 
       - name: Sign SBOM with Sigstore (keyless OIDC)
-        uses: sigstore/gh-action-sigstore-python@v3.3.0
+        uses: sigstore/gh-action-sigstore-python@v3.4.0
         with:
           inputs: sbom.cdx.json licenses.json
 
